@@ -5,9 +5,11 @@ from utils.api_client import ApiClient, load_config
 
 LOGIN_API = "/api/loginApi"
 LOGOUT_API = "/api/logoutAction"
+USER_INDEX_INFO_API = "/api/userIndexInfo"
+SYS_USER_PAGE_API = "/api/sysUser/page"
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="function")
 def client():
     return ApiClient()
 
@@ -44,6 +46,27 @@ def parse_json_safely(resp):
 def get_token_from_body(body: dict):
     data = body.get("data") or {}
     return data.get("token")
+
+
+def assert_business_failed(resp):
+    """
+    只要不是 success=true 且 code=00000，就认为没有正常业务成功。
+    兼容 401 / 403 / 500 / 200 + success=false 等情况。
+    """
+    body = parse_json_safely(resp)
+
+    print("status_code:", resp.status_code)
+    print("response_body:", body)
+
+    is_success = (
+        resp.status_code == 200
+        and body.get("success") is True
+        and body.get("code") == "00000"
+    )
+
+    assert is_success is False
+
+    return body
 
 
 def assert_login_success(resp):
@@ -137,23 +160,15 @@ def test_login_empty_password(client, config):
 
 
 @pytest.mark.login
-def test_access_without_token_should_fail():
-    """未携带 token 访问退出接口，不能被当作正常登录态处理"""
+def test_access_user_info_without_token_should_fail():
+    """未携带 token 访问用户首页信息失败"""
     no_token_client = ApiClient()
     no_token_client.clear_token()
 
-    resp = no_token_client.get(LOGOUT_API)
+    resp = no_token_client.get(USER_INDEX_INFO_API)
 
-    body = parse_json_safely(resp)
+    assert_business_failed(resp)
 
-    print("status_code:", resp.status_code)
-    print("response_body:", body)
-
-    # 只要不是正常业务成功即可
-    if resp.status_code == 500:
-        assert True
-    else:
-        assert body.get("success") is False or body.get("code") != "00000"
 
 @pytest.mark.login
 def test_access_with_invalid_token_should_fail():
@@ -198,3 +213,86 @@ def test_logout_success(client, config):
     assert logout_resp.status_code == 200
     assert body.get("success") is True
     assert body.get("code") == "00000"
+
+
+@pytest.mark.login
+def test_login_then_get_user_index_info_success(client, config):
+    """登录成功后，携带 token 获取当前用户首页信息成功"""
+    client.clear_token()
+
+    payload = build_login_payload(
+        config["admin"]["username"],
+        config["admin"]["password"]
+    )
+
+    login_resp = client.post(LOGIN_API, json=payload)
+
+    print("login_status_code:", login_resp.status_code)
+    print("login_response_text:", login_resp.text)
+
+    token = assert_login_success(login_resp)
+
+    client.set_token(token)
+
+    user_info_resp = client.get(USER_INDEX_INFO_API)
+    body = parse_json_safely(user_info_resp)
+
+    print("user_index_info_response:", body)
+
+    assert user_info_resp.status_code == 200
+    assert body.get("success") is True
+    assert body.get("code") == "00000"
+    assert body.get("data") is not None
+
+
+@pytest.mark.login
+def test_logout_then_old_token_should_fail(client, config):
+    """退出登录后，旧 token 再访问用户信息应失败"""
+    client.clear_token()
+
+    payload = build_login_payload(
+        config["admin"]["username"],
+        config["admin"]["password"]
+    )
+
+    login_resp = client.post(LOGIN_API, json=payload)
+
+    print("login_status_code:", login_resp.status_code)
+    print("login_response_text:", login_resp.text)
+
+    token = assert_login_success(login_resp)
+
+    client.set_token(token)
+
+    logout_resp = client.get(LOGOUT_API)
+    logout_body = parse_json_safely(logout_resp)
+
+    print("logout_response:", logout_body)
+
+    assert logout_resp.status_code == 200
+    assert logout_body.get("success") is True
+    assert logout_body.get("code") == "00000"
+
+    # 继续使用旧 token 访问用户首页信息，应失败
+    user_info_resp = client.get(USER_INDEX_INFO_API)
+
+    assert_business_failed(user_info_resp)
+
+    # 清理当前 client 的 token，避免影响后续用例
+    client.clear_token()
+
+
+@pytest.mark.login
+def test_access_sys_user_page_without_token_should_fail():
+    """未携带 token 访问用户分页接口失败"""
+    no_token_client = ApiClient()
+    no_token_client.clear_token()
+
+    resp = no_token_client.get(SYS_USER_PAGE_API, params={
+        "orgIdCondition": "",
+        "searchText": "",
+        "pageNo": 1,
+        "pageSize": 20
+    })
+
+    assert_business_failed(resp)

@@ -5,11 +5,45 @@ from utils.api_client import ApiClient, load_config
 
 LOGIN_API = "/api/loginApi"
 MENU_GROUP_API = "/api/sysMenu/getAppMenuGroupDetail"
+MENU_DETAIL_API = "/api/sysMenu/detail"
+MENU_OPTIONS_PAGE_API = "/api/sysMenuOptions/page"
+RESOURCE_PAGE_API = "/api/resource/pageList"
 
 
 @pytest.fixture(scope="module")
 def client():
     return ApiClient()
+
+
+@pytest.fixture(scope="module")
+def normal_client(config):
+    """登录普通用户账号，并设置 token。"""
+    normal_user = config.get("normal_user")
+
+    if not normal_user:
+        pytest.skip("未配置 normal_user，跳过普通用户无权限测试")
+
+    normal_client = ApiClient()
+
+    payload = build_login_payload(
+        normal_user["username"],
+        normal_user["password"]
+    )
+
+    resp = normal_client.post(LOGIN_API, json=payload)
+
+    print("normal_user_login_status_code:", resp.status_code)
+    print("normal_user_login_response_text:", resp.text)
+
+    assert resp.status_code == 200
+
+    body = resp.json()
+    assert body["success"] is True
+    assert body["code"] == "00000"
+    assert body["data"]["token"]
+
+    normal_client.set_token(body["data"]["token"])
+    return normal_client
 
 
 @pytest.fixture(scope="module")
@@ -85,6 +119,22 @@ def flatten_menus(menu_list):
 
     return result
 
+def find_menu_by_name(admin_client, menu_name: str):
+    """从后台菜单树中按名称查找菜单节点。"""
+    resp = admin_client.get(MENU_GROUP_API, params={"searchText": ""})
+
+    assert resp.status_code == 200
+
+    body = resp.json()
+    assert_success_response(body)
+
+    for app in body["data"]:
+        all_menus = flatten_menus(app.get("menuList") or [])
+        for menu in all_menus:
+            if menu.get("menuName") == menu_name:
+                return menu
+
+    return None
 
 @pytest.mark.smoke
 @pytest.mark.menu
@@ -243,3 +293,86 @@ def test_query_menu_group_without_token_should_fail():
 
     assert body["success"] is False
     assert body["code"] != "00000"
+
+
+@pytest.mark.menu
+def test_menu_detail_success(admin_client):
+    """
+    用例：查看菜单详情成功。
+    目的：验证可从菜单树中提取 menuId，并通过详情接口查询菜单完整信息。
+    """
+    menu = find_menu_by_name(admin_client, "角色")
+
+    assert menu is not None
+    assert menu.get("menuId")
+
+    menu_id = menu["menuId"]
+
+    resp = admin_client.get(MENU_DETAIL_API, params={
+        "menuId": menu_id
+    })
+
+    print("detail_status_code:", resp.status_code)
+    print("detail_response_text:", resp.text)
+
+    assert resp.status_code == 200
+
+    body = resp.json()
+    assert_success_response(body)
+
+    data = body["data"]
+
+    assert data is not None
+    assert "menuName" in data
+    assert data["menuName"] == "角色"
+
+
+@pytest.mark.menu
+def test_query_menu_options_page_success(admin_client):
+    """
+    用例：查询菜单功能分页成功。
+    目的：验证菜单功能点/按钮权限配置接口可正常返回分页结构。
+    """
+    resp = admin_client.get(MENU_OPTIONS_PAGE_API, params={
+        "pageNo": 1,
+        "pageSize": 20
+    })
+
+    print("menu_options_status_code:", resp.status_code)
+    print("menu_options_response_text:", resp.text)
+
+    assert resp.status_code == 200
+
+    body = resp.json()
+    assert_success_response(body)
+
+    data = body["data"]
+
+    assert data is not None
+    assert "pageNo" in data
+    assert "pageSize" in data
+    assert "totalPage" in data
+    assert "totalRows" in data
+    assert "rows" in data
+    assert isinstance(data["rows"], list)
+
+@pytest.mark.menu
+def test_query_menu_group_without_auth_menu_permission_should_fail(normal_client):
+    """
+    用例：普通用户无 AUTH_MENU 权限访问菜单管理失败。
+    目的：验证菜单管理接口不仅要求登录，还要求具备 AUTH_MENU 权限码。
+    """
+    resp = normal_client.get(MENU_GROUP_API, params={
+        "searchText": ""
+    })
+
+    print("no_permission_status_code:", resp.status_code)
+    print("no_permission_response_text:", resp.text)
+
+    body = resp.json()
+
+    assert body["success"] is False
+    assert body["code"] != "00000"
+
+    if body.get("code") == "B0309":
+        assert "权限校验失败" in body.get("message", "")
